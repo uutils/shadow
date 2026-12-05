@@ -16,6 +16,7 @@ use clap::{Arg, ArgAction, Command};
 use uucore::error::{UError, UResult};
 
 use shadow_core::audit;
+use shadow_core::cli::AlreadyPrinted;
 use shadow_core::error::ShadowError;
 use shadow_core::group::GroupEntry;
 use shadow_core::gshadow::GshadowEntry;
@@ -201,8 +202,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     // Restore signals before potentially long-running home removal.
     drop(signals);
 
-    // 7. Optionally remove the mail spool and home directory.
-    if remove_home {
+    // 7. Optionally remove the mail spool and home directory. The account is
+    //    already gone, so a spool or home that was kept is exit 12 only after
+    //    the steps below have run.
+    let removal = if remove_home {
         remove_spool_and_home(
             &root,
             login,
@@ -210,8 +213,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             saved_uid,
             force,
             home_shared_by_other,
-        )?;
-    }
+        )
+    } else {
+        Ok(())
+    };
 
     if selinux_user {
         shadow_core::selinux::remove_login(login)
@@ -223,7 +228,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
 
     audit::log_user_event("DEL_USER", login, saved_uid, true);
 
-    Ok(())
+    removal.map_err(Into::into)
 }
 
 #[must_use]
@@ -286,7 +291,9 @@ pub fn uu_app() -> Command {
 /// Remove the mail spool and the home of the account being deleted, for `-r`.
 ///
 /// Either one missing is said on stderr and is not a failure, spool first, as
-/// upstream does.
+/// upstream does. A spool the user does not own is kept unless `force`; the
+/// home is still removed. Whatever is kept is said here, in that order, and
+/// the error only carries `CANT_REMOVE_HOME` for the caller to return last.
 fn remove_spool_and_home(
     root: &SysRoot,
     login: &str,
@@ -294,29 +301,78 @@ fn remove_spool_and_home(
     uid: u32,
     force: bool,
     shared_by_other: bool,
-) -> Result<(), UserdelError> {
+) -> Result<(), AlreadyPrinted> {
+    let mut kept = false;
     let mail = root.resolve(&format!("/var/mail/{login}"));
-    // `exists()` follows a symlink on purpose, here and for the home below:
-    // Ubuntu 26.04's `userdel -r` reports a dangling link as not found, exit
-    // 0, and leaves it in place.
-    if mail.exists() {
-        let _ = std::fs::remove_file(&mail);
-    } else {
-        uucore::show_error!("{login} mail spool ({}) not found", mail.display());
+    match remove_mail_spool(&mail, uid, force) {
+        Spool::Removed => {}
+        Spool::Missing => {
+            uucore::show_error!("{login} mail spool ({}) not found", mail.display());
+        }
+        Spool::NotOwned => {
+            uucore::show_error!("{} not owned by {login}, not removing", mail.display());
+            kept = true;
+        }
     }
 
     if home.is_empty() {
         // Nothing to remove; upstream names the empty path all the same.
         uucore::show_error!("{login} home directory () not found");
-        return Ok(());
-    }
-    let home = root.resolve(home);
-    if home.exists() {
-        safe_remove_home(&home, uid, force, shared_by_other)
     } else {
-        uucore::show_error!("{login} home directory ({}) not found", home.display());
-        Ok(())
+        let home = root.resolve(home);
+        // `exists()` follows a symlink on purpose: Ubuntu 26.04's `userdel -r`
+        // reports a dangling link as not found, exit 0, and leaves it in place.
+        if home.exists() {
+            if let Err(e) = safe_remove_home(&home, uid, force, shared_by_other) {
+                uucore::show_error!("{e}");
+                kept = true;
+            }
+        } else {
+            uucore::show_error!("{login} home directory ({}) not found", home.display());
+        }
     }
+
+    if kept {
+        return Err(AlreadyPrinted(exit_codes::CANT_REMOVE_HOME));
+    }
+    Ok(())
+}
+
+/// What `-r` did with the mail spool.
+enum Spool {
+    Removed,
+    Missing,
+    NotOwned,
+}
+
+/// Remove the mail spool at `mail` unless it belongs to someone other than
+/// `uid` and `force` is not given.
+///
+/// Ownership is that of the file a symlink leads to; only the link is removed.
+/// The check and the unlink go through one descriptor on the directory, so it
+/// cannot be swapped in between.
+fn remove_mail_spool(mail: &Path, uid: u32, force: bool) -> Spool {
+    use rustix::fs::{AtFlags, Mode, OFlags};
+
+    let (Some(parent), Some(name)) = (mail.parent(), mail.file_name()) else {
+        return Spool::Missing;
+    };
+    let Ok(dir) = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return Spool::Missing;
+    };
+    let Ok(target) = rustix::fs::statat(&dir, name, AtFlags::empty()) else {
+        return Spool::Missing;
+    };
+    if !force && target.st_uid != uid {
+        return Spool::NotOwned;
+    }
+    // Ignored as it always was here; upstream warns and exits 12, a separate fix.
+    let _ = rustix::fs::unlinkat(&dir, name, AtFlags::empty());
+    Spool::Removed
 }
 
 // ---------------------------------------------------------------------------
