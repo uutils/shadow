@@ -748,10 +748,9 @@ struct SpoolCase {
     target: std::path::PathBuf,
 }
 
-/// `kind` is `"file"` for a regular spool, or `"link"` for a spool that is a
-/// symlink to a file outside /var/mail; that file, or the spool itself, is
-/// owned by `owner`.
-fn spool_case(kind: &str, owner: u32) -> SpoolCase {
+/// The spool is a regular file, or with `link` a symlink to a file outside
+/// /var/mail; that file, or the spool itself, is owned by `owner`.
+fn spool_case(link: bool, owner: u32) -> SpoolCase {
     let dir = setup_root_dir();
     let root = dir.path().to_path_buf();
     let home = root.join("home/testuser");
@@ -760,7 +759,7 @@ fn spool_case(kind: &str, owner: u32) -> SpoolCase {
     std::fs::create_dir_all(root.join("var/mail")).expect("mail dir");
     let spool = root.join("var/mail/testuser");
     let target = root.join("srv-mailbox");
-    if kind == "link" {
+    if link {
         std::fs::write(&target, "mail").expect("link target");
         std::os::unix::fs::chown(&target, Some(owner), Some(owner)).expect("chown target");
         std::os::unix::fs::symlink(&target, &spool).expect("spool link");
@@ -792,7 +791,7 @@ fn test_remove_keeps_a_mail_spool_the_user_does_not_own() {
         return;
     }
 
-    let case = spool_case("file", 0);
+    let case = spool_case(false, 0);
     let out = run_spool_case(&case, &["-r"]);
     out.assert_code(12);
     assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
@@ -815,7 +814,7 @@ fn test_remove_force_removes_a_mail_spool_the_user_does_not_own() {
         return;
     }
 
-    let case = spool_case("file", 0);
+    let case = spool_case(false, 0);
     let out = run_spool_case(&case, &["-r", "-f"]);
     out.assert_code(0);
     assert!(out.stderr.is_empty(), "stderr: {:?}", out.stderr);
@@ -831,7 +830,7 @@ fn test_remove_keeps_a_spool_link_to_a_file_the_user_does_not_own() {
         return;
     }
 
-    let case = spool_case("link", 0);
+    let case = spool_case(true, 0);
     let out = run_spool_case(&case, &["-r"]);
     out.assert_code(12);
     assert_eq!(
@@ -855,7 +854,7 @@ fn test_remove_force_removes_a_spool_link_but_not_its_target() {
         return;
     }
 
-    let case = spool_case("link", 0);
+    let case = spool_case(true, 0);
     let out = run_spool_case(&case, &["-r", "-f"]);
     out.assert_code(0);
     assert!(out.stderr.is_empty(), "stderr: {:?}", out.stderr);
@@ -871,7 +870,7 @@ fn test_remove_removes_a_spool_link_to_the_users_own_file() {
         return;
     }
 
-    let case = spool_case("link", 1000);
+    let case = spool_case(true, 1000);
     let out = run_spool_case(&case, &["-r"]);
     out.assert_code(0);
     assert!(out.stderr.is_empty(), "stderr: {:?}", out.stderr);
