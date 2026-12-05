@@ -348,12 +348,9 @@ enum Spool {
 /// Remove the mail spool at `mail` unless it belongs to someone other than
 /// `uid` and `force` is not given.
 ///
-/// Ownership is that of the file the entry leads to: Ubuntu 26.04's `userdel
-/// -r` keeps a symlink to another user's file, removes a symlink to the
-/// user's own, and reports a dangling one as not found and leaves it. The
-/// entry is looked up once through a descriptor on its directory, and the
-/// unlink goes through that same descriptor, so the directory cannot be
-/// swapped for another between the ownership check and the removal.
+/// Ownership is that of the file a symlink leads to; only the link is removed.
+/// The check and the unlink go through one descriptor on the directory, so it
+/// cannot be swapped in between.
 fn remove_mail_spool(mail: &Path, uid: u32, force: bool) -> Spool {
     use rustix::fs::{AtFlags, Mode, OFlags};
 
@@ -373,7 +370,7 @@ fn remove_mail_spool(mail: &Path, uid: u32, force: bool) -> Spool {
     if !force && target.st_uid != uid {
         return Spool::NotOwned;
     }
-    // A failed unlink has never been reported here; that is not this check's to change.
+    // Ignored as it always was here; upstream warns and exits 12, a separate fix.
     let _ = rustix::fs::unlinkat(&dir, name, AtFlags::empty());
     Spool::Removed
 }
