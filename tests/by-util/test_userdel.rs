@@ -879,3 +879,44 @@ fn test_remove_removes_a_spool_link_to_the_users_own_file() {
     assert!(case.target.exists(), "the link target should be untouched");
     assert!(!case.home.exists(), "the home should have been removed");
 }
+
+/// The account is gone before the spool is looked at, so keeping the spool
+/// must not skip what follows the removal: the audit record, the last of those
+/// steps, is still written, and exit 12 comes after it.
+#[test]
+fn test_remove_keeping_the_spool_still_records_the_deletion() {
+    if crate::common::skip_unless_root() {
+        return;
+    }
+    let Some(listener) = crate::common::SyslogListener::bind() else {
+        return;
+    };
+
+    // A login of its own: other tests running alongside log about `testuser`.
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("etc")).expect("etc");
+    std::fs::write(
+        root.join("etc/passwd"),
+        "root:x:0:0:root:/root:/bin/bash\nspoolaudit:x:1000:1000::/home/spoolaudit:/bin/sh\n",
+    )
+    .expect("passwd");
+    std::fs::write(root.join("etc/group"), "root:x:0:\n").expect("group");
+    let home = root.join("home/spoolaudit");
+    std::fs::create_dir_all(&home).expect("home");
+    std::os::unix::fs::chown(&home, Some(1000), Some(1000)).expect("chown home");
+    std::fs::create_dir_all(root.join("var/mail")).expect("mail dir");
+    let spool = root.join("var/mail/spoolaudit");
+    std::fs::write(&spool, "mail").expect("spool");
+
+    let prefix = root.to_str().expect("non-UTF-8 temp path");
+    let out = crate::common::run("userdel", &["-P", prefix, "-r", "spoolaudit"]);
+    out.assert_code(12);
+    assert!(spool.exists(), "the spool should have been kept");
+    assert!(!home.exists(), "the home should have been removed");
+    let passwd = std::fs::read_to_string(root.join("etc/passwd")).expect("read passwd");
+    assert!(!passwd.contains("spoolaudit:"), "{passwd}");
+    let line = listener.line_about("spoolaudit");
+    assert!(line.contains("op=DEL_USER"), "{line}");
+    assert!(line.contains("res=success"), "{line}");
+}

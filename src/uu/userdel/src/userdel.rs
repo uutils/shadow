@@ -16,6 +16,7 @@ use clap::{Arg, ArgAction, Command};
 use uucore::error::{UError, UResult};
 
 use shadow_core::audit;
+use shadow_core::cli::AlreadyPrinted;
 use shadow_core::error::ShadowError;
 use shadow_core::group::GroupEntry;
 use shadow_core::gshadow::GshadowEntry;
@@ -201,8 +202,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     // Restore signals before potentially long-running home removal.
     drop(signals);
 
-    // 7. Optionally remove the mail spool and home directory.
-    if remove_home {
+    // 7. Optionally remove the mail spool and home directory. The account is
+    //    already gone, so a spool or home that was kept is exit 12 only after
+    //    the steps below have run.
+    let removal = if remove_home {
         remove_spool_and_home(
             &root,
             login,
@@ -210,8 +213,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             saved_uid,
             force,
             home_shared_by_other,
-        )?;
-    }
+        )
+    } else {
+        Ok(())
+    };
 
     if selinux_user {
         shadow_core::selinux::remove_login(login)
@@ -223,7 +228,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
 
     audit::log_user_event("DEL_USER", login, saved_uid, true);
 
-    Ok(())
+    removal.map_err(Into::into)
 }
 
 #[must_use]
@@ -287,7 +292,8 @@ pub fn uu_app() -> Command {
 ///
 /// Either one missing is said on stderr and is not a failure, spool first, as
 /// upstream does. A spool the user does not own is kept unless `force`; the
-/// home is still removed, and the exit status is then `CANT_REMOVE_HOME`.
+/// home is still removed. Whatever is kept is said here, in that order, and
+/// the error only carries `CANT_REMOVE_HOME` for the caller to return last.
 fn remove_spool_and_home(
     root: &SysRoot,
     login: &str,
@@ -295,19 +301,19 @@ fn remove_spool_and_home(
     uid: u32,
     force: bool,
     shared_by_other: bool,
-) -> UResult<()> {
+) -> Result<(), AlreadyPrinted> {
+    let mut kept = false;
     let mail = root.resolve(&format!("/var/mail/{login}"));
-    let spool_kept = match remove_mail_spool(&mail, uid, force) {
-        Spool::Removed => false,
+    match remove_mail_spool(&mail, uid, force) {
+        Spool::Removed => {}
         Spool::Missing => {
             uucore::show_error!("{login} mail spool ({}) not found", mail.display());
-            false
         }
         Spool::NotOwned => {
             uucore::show_error!("{} not owned by {login}, not removing", mail.display());
-            true
+            kept = true;
         }
-    };
+    }
 
     if home.is_empty() {
         // Nothing to remove; upstream names the empty path all the same.
@@ -317,15 +323,17 @@ fn remove_spool_and_home(
         // `exists()` follows a symlink on purpose: Ubuntu 26.04's `userdel -r`
         // reports a dangling link as not found, exit 0, and leaves it in place.
         if home.exists() {
-            safe_remove_home(&home, uid, force, shared_by_other)?;
+            if let Err(e) = safe_remove_home(&home, uid, force, shared_by_other) {
+                uucore::show_error!("{e}");
+                kept = true;
+            }
         } else {
             uucore::show_error!("{login} home directory ({}) not found", home.display());
         }
     }
 
-    if spool_kept {
-        // Already said above, in its place before anything about the home.
-        return Err(shadow_core::cli::AlreadyPrinted(exit_codes::CANT_REMOVE_HOME).into());
+    if kept {
+        return Err(AlreadyPrinted(exit_codes::CANT_REMOVE_HOME));
     }
     Ok(())
 }
