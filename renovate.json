@@ -10,6 +10,14 @@
         ".github/workflows/release.yml"
       ],
       "enabled": false
+    },
+    {
+      "description": "parse_datetime's public API takes and returns jiff types, so each parse_datetime release requires one jiff major. Updated apart, each pull request fails: the new parse_datetime cannot build against the old jiff, and the new jiff alone leaves two jiff majors, which deny.toml forbids.",
+      "matchPackageNames": [
+        "jiff",
+        "parse_datetime"
+      ],
+      "groupName": "jiff and parse_datetime"
     }
   ],
   "customManagers": [

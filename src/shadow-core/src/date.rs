@@ -79,7 +79,7 @@ pub fn parse_expire_date(s: &str) -> Result<Option<i64>, ShadowError> {
         .bytes()
         .all(|b| b.is_ascii_digit() || b == b'-' || b == b'+')
     {
-        return parse_free_form_date(s, jiff::Zoned::now());
+        return parse_free_form_date(s, jiff::ZonedDateTime::now());
     }
 
     // A bare integer is already days since the epoch.
@@ -122,7 +122,7 @@ pub fn parse_expire_date(s: &str) -> Result<Option<i64>, ShadowError> {
 /// and return its day number. The time of day is dropped: the field holds a
 /// day. Relative forms such as `tomorrow` count from `now`, which the caller
 /// reads once so that every relative form is resolved against one instant.
-fn parse_free_form_date(s: &str, now: jiff::Zoned) -> Result<Option<i64>, ShadowError> {
+fn parse_free_form_date(s: &str, now: jiff::ZonedDateTime) -> Result<Option<i64>, ShadowError> {
     let invalid = || ShadowError::Validation(format!("invalid date '{s}'").into());
 
     let zoned = parse_datetime::parse_datetime_at_date(now, s)
@@ -287,7 +287,7 @@ mod tests {
         // the clock again, or kept the time of day, land on the wrong day.
         let now = jiff::civil::date(2030, 1, 2)
             .at(23, 59, 59, 0)
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .unwrap();
         // 2030-01-02 is day 21916.
         for (form, day) in [
