@@ -1246,6 +1246,57 @@ E
     rm -f /usr/local/bin/ed-append /usr/local/bin/ed-slow
 }
 
+# ── Lock files: the upstream on-disk form ──────────────────────────
+
+# shadow-utils writes a lock as the holder's pid followed by one NUL byte
+# (`/etc/group.lock` held by pid 99 is `9 9 \0`). Both suites must read each
+# other's locks: one that took a live upstream lock for a stale one would
+# delete it and edit the file under the other's feet.
+test_lock_interop() {
+    section "lock files — the upstream pid-and-NUL form"
+
+    groupdel lk_team 2>/dev/null || true
+    rm -f /etc/group.lock
+
+    # What we write, captured while vigr holds the lock: its pid and a NUL.
+    cat > /usr/local/bin/ed-copylock <<'E'
+#!/bin/sh
+cp /etc/group.lock "$LOCKCOPY"
+E
+    chmod +x /usr/local/bin/ed-copylock
+    local copy
+    copy=$(mktemp)
+    env LOCKCOPY="$copy" EDITOR=ed-copylock vigr -q &
+    local vigr_pid=$!
+    wait "$vigr_pid"
+    assert_ok "the lock holds the holder's pid and a NUL, as upstream writes it" \
+        cmp "$copy" <(printf '%d\0' "$vigr_pid")
+    rm -f "$copy" /usr/local/bin/ed-copylock
+
+    # A live lock in that form is waited on, not swept away as stale.
+    sleep 30 &
+    local holder=$!
+    printf '%d\0' "$holder" > /etc/group.lock
+    groupadd lk_team &
+    local adder=$!
+    sleep 1
+    assert_ok "groupadd waits on a live upstream-form lock" kill -0 "$adder"
+    assert_ok "and leaves the holder's lock in place" \
+        cmp /etc/group.lock <(printf '%d\0' "$holder")
+    assert_file_not_contains "and has not touched /etc/group" /etc/group '^lk_team:'
+
+    # Once the holder is gone (and reaped), the same lock is stale.
+    kill "$holder"
+    wait "$holder" 2>/dev/null
+    local rc=0
+    wait "$adder" || rc=$?
+    assert_ok "groupadd proceeds once the holder has exited" test "$rc" -eq 0
+    assert_file_contains "the group was added" /etc/group '^lk_team:'
+    assert_ok "no lock is left behind" bash -c "! test -e /etc/group.lock"
+
+    groupdel lk_team 2>/dev/null || true
+}
+
 # ── newusers: batch account creation ───────────────────────────────
 
 test_newusers() {
@@ -1538,6 +1589,7 @@ main() {
     test_chgpasswd
     test_newusers
     test_vipw
+    test_lock_interop
     test_pwconv_family
     test_login
     test_idmap
