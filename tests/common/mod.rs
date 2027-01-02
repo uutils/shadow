@@ -137,3 +137,97 @@ pub fn run_cmd(cmd: &mut std::process::Command) -> Output {
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     }
 }
+
+/// Listens on `/dev/log` for the life of a test, and removes it afterwards.
+///
+/// Sending to a full datagram socket blocks, and every test in this process
+/// that logs sends to this one while it exists, the test's own tool included.
+/// So a thread keeps it drained the whole time.
+///
+/// There is one `/dev/log`, so tests that listen take turns: a second one
+/// waits for the first to drop its listener, where it would otherwise find the
+/// socket taken and skip.
+pub struct SyslogListener {
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    // Fields drop after `drop` has run, so the next test waits for the socket to go.
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+impl SyslogListener {
+    const PATH: &'static str = "/dev/log";
+
+    /// `None` where a real syslog daemon already owns the socket: taking it
+    /// over would lose that daemon's log, and its messages cannot be read here.
+    #[must_use]
+    pub fn bind() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // A test that panicked while listening still removed the socket.
+        let turn = TURN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if std::fs::symlink_metadata(Self::PATH).is_ok() {
+            return None;
+        }
+        let socket = std::os::unix::net::UnixDatagram::bind(Self::PATH).expect("bind /dev/log");
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+            .expect("set timeout");
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let lines = std::sync::Arc::clone(&lines);
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(n) = socket.recv(&mut buf) {
+                        lines
+                            .lock()
+                            .expect("lines lock")
+                            .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    }
+                }
+            })
+        };
+        Some(Self {
+            lines,
+            stop,
+            reader: Some(reader),
+            _turn: turn,
+        })
+    }
+
+    /// The first line about `login`. Tests run in parallel in this process and
+    /// log too, so lines about other accounts are expected here.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no such line arrives within ten seconds.
+    #[must_use]
+    pub fn line_about(&self, login: &str) -> String {
+        let needle = format!("acct=\"{login}\"");
+        for _ in 0..1000 {
+            let lines = self.lines.lock().expect("lines lock");
+            if let Some(line) = lines.iter().find(|line| line.contains(&needle)) {
+                return line.clone();
+            }
+            drop(lines);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no syslog line about {login}");
+    }
+}
+
+impl Drop for SyslogListener {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        let _ = std::fs::remove_file(Self::PATH);
+    }
+}
