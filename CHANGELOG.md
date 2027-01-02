@@ -122,6 +122,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `chage LOGIN` takes a line of blanks as an answer that does not parse, exit 1 with
   nothing written, as upstream does; only an empty line keeps a value (#387)
 
+- A lock file left by shadow-utils (the pid followed by a NUL) is read as held, not
+  deleted as stale, and ours are written the same way (#399)
+
 - `userdel` removes a user whose private group is the last entry in /etc/gshadow.
   It exited 10 with the account already gone from /etc/passwd
 
